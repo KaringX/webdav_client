@@ -5,6 +5,9 @@ class MultiStatusResponse {
   /// The decoded href of the resource the response applies to.
   final String href;
 
+  /// The href exactly as the server sent it, still percent-encoded.
+  final String rawHref;
+
   /// Top-level HTTP status code (outside of propstat blocks), if present.
   final int? statusCode;
 
@@ -25,6 +28,7 @@ class MultiStatusResponse {
 
   const MultiStatusResponse({
     required this.href,
+    this.rawHref = '',
     required this.propstats,
     this.statusCode,
     this.rawStatus,
@@ -60,30 +64,19 @@ List<MultiStatusResponse> parseMultiStatus(String xmlString) {
   final document = XmlDocument.parse(xmlString);
   final responses = <MultiStatusResponse>[];
 
-  for (final responseElement in findAllElements(document, 'response')) {
-    final href = getElementText(responseElement, 'href');
-    final decodedHref =
-        href != null && href.isNotEmpty ? _decodeHref(href) : '';
+  for (final responseElement in multiStatusResponses(document)) {
+    final href = hrefText(responseElement);
+    final decodedHref = href != null ? decodeHref(href) : '';
 
-    final overallStatusElement = responseElement.childElements.firstWhereOrNull(
-      (element) =>
-          element.name.local == 'status' &&
-          element.parentElement == responseElement,
-    );
+    final overallStatusElement = davChild(responseElement, 'status');
     final overallStatusText = overallStatusElement?.innerText;
     final overallStatusCode =
-        overallStatusText != null ? _parseStatusCode(overallStatusText) : null;
+        overallStatusText != null ? parseStatusLine(overallStatusText) : null;
 
-    final errorElement = responseElement.childElements.firstWhereOrNull(
-      (element) => element.name.local == 'error',
-    );
+    final errorElement = davChild(responseElement, 'error');
     final responseDescriptionElement =
-        responseElement.childElements.firstWhereOrNull(
-      (element) => element.name.local == 'responsedescription',
-    );
-    final locationElement = responseElement.childElements.firstWhereOrNull(
-      (element) => element.name.local == 'location',
-    );
+        davChild(responseElement, 'responsedescription');
+    final locationElement = davChild(responseElement, 'location');
 
     String? responseDescription;
     if (responseDescriptionElement != null) {
@@ -95,23 +88,23 @@ List<MultiStatusResponse> parseMultiStatus(String xmlString) {
 
     String? locationHref;
     if (locationElement != null) {
-      final hrefElement = findElements(locationElement, 'href').firstOrNull;
+      final hrefElement = davChild(locationElement, 'href');
       if (hrefElement != null) {
-        final hrefText = hrefElement.innerText;
+        final hrefText = hrefElement.innerText.trim();
         if (hrefText.isNotEmpty) {
-          locationHref = _decodeHref(hrefText);
+          locationHref = decodeHref(hrefText);
         }
       }
     }
 
     final propstats = <MultiStatusPropstat>[];
-    for (final propstatElement in findElements(responseElement, 'propstat')) {
-      final statusElement = findElements(propstatElement, 'status').firstOrNull;
+    for (final propstatElement in davChildren(responseElement, 'propstat')) {
+      final statusElement = davChild(propstatElement, 'status');
       final statusText = statusElement?.innerText;
       final statusCode =
-          statusText != null ? _parseStatusCode(statusText) : null;
+          statusText != null ? parseStatusLine(statusText) : null;
 
-      final propElement = findElements(propstatElement, 'prop').firstOrNull;
+      final propElement = davChild(propstatElement, 'prop');
       final properties = <String, XmlElement>{};
       if (propElement != null) {
         for (final prop in propElement.childElements) {
@@ -135,6 +128,7 @@ List<MultiStatusResponse> parseMultiStatus(String xmlString) {
     responses.add(
       MultiStatusResponse(
         href: decodedHref,
+        rawHref: href ?? '',
         propstats: propstats,
         statusCode: overallStatusCode,
         rawStatus: overallStatusText,
@@ -148,16 +142,17 @@ List<MultiStatusResponse> parseMultiStatus(String xmlString) {
   return responses;
 }
 
-/// Parse a Multi-Status response into a map keyed by decoded href, mirroring
-/// SabreDAV's `Client::parseMultiStatus`.
+/// Parse a Multi-Status response into a map keyed by [keyOf], the decoded
+/// href by default, mirroring SabreDAV's `Client::parseMultiStatus`.
 Map<String, Map<int, Map<String, XmlElement>>> parseMultiStatusToMap(
-  String xmlString,
-) {
+  String xmlString, {
+  String Function(MultiStatusResponse response)? keyOf,
+}) {
   final responses = parseMultiStatus(xmlString);
   final result = <String, Map<int, Map<String, XmlElement>>>{};
 
   for (final response in responses) {
-    final hrefKey = response.href;
+    final hrefKey = keyOf?.call(response) ?? response.href;
     final statusMap =
         result.putIfAbsent(hrefKey, () => <int, Map<String, XmlElement>>{});
 
@@ -186,67 +181,95 @@ Map<String, Map<int, Map<String, XmlElement>>> parseMultiStatusToMap(
   return result;
 }
 
-String _decodeHref(String value) {
+/// Parse the XML body of [resp] with [parse], reporting a missing or
+/// malformed body as a [WebdavException] that names the [request].
+T _parseXmlBody<T>(
+  Response<Object?> resp,
+  String request,
+  T Function(String body) parse,
+) {
+  WebdavException<Object?> error(String message) => WebdavException(
+        message: message,
+        statusCode: resp.statusCode,
+        statusMessage: resp.statusMessage,
+        response: resp,
+      );
+
+  final body = resp.data;
+  if (body is! String || body.trim().isEmpty) {
+    throw error('$request response did not include a multi-status body');
+  }
   try {
-    return Uri.decodeFull(value);
-  } on FormatException {
-    return value;
+    return parse(body);
+  } on XmlException catch (e) {
+    throw error('Unable to parse $request response: $e');
+  } on FormatException catch (e) {
+    // Such as an href that is not a valid URI reference.
+    throw error('Malformed $request response: $e');
   }
 }
 
-List<String> parsePropPatchFailureMessages(String xmlString) {
-  final responses = parseMultiStatus(xmlString);
+List<String> parsePropPatchFailureMessages(String xmlString) =>
+    _multiStatusFailures(
+      parseMultiStatus(xmlString),
+      action: 'update properties for',
+      propsLabel: 'Failed props',
+      alwaysListProps: true,
+    );
+
+List<String> parseMultiStatusFailureMessages(String xmlString) =>
+    _memberFailures(parseMultiStatus(xmlString));
+
+List<String> _memberFailures(List<MultiStatusResponse> responses) =>
+    _multiStatusFailures(
+      responses,
+      action: 'process',
+      propsLabel: 'Props',
+      alwaysListProps: false,
+    );
+
+/// Describe every failed entry of a Multi-Status body. RFC 4918 §14.24 and
+/// §14.22 require a status for each propstat and a status or propstats for
+/// each response, so a missing or unparsable one counts as a failure.
+List<String> _multiStatusFailures(
+  List<MultiStatusResponse> responses, {
+  required String action,
+  required String propsLabel,
+  required bool alwaysListProps,
+}) {
   final failures = <String>[];
 
   for (final response in responses) {
-    for (final propstat in response.propstats) {
-      final status = propstat.statusCode;
-      if (status != null && status >= 400) {
-        final propNames =
-            propstat.properties.values.map(_formatPropertyName).toList();
-        final statusText = propstat.rawStatus ?? 'HTTP status $status';
-        final description = response.responseDescription;
-        final descriptionSuffix = description == null ? '' : '. $description';
-        failures.add(
-          'Failed to update properties for ${response.href}: '
-          '$statusText. Failed props: $propNames$descriptionSuffix',
-        );
-      }
+    final description = response.responseDescription;
+    final descriptionSuffix = description == null ? '' : '. $description';
+
+    String? failedStatus(int? code, String? raw) {
+      if (code != null) return code >= 400 ? raw ?? 'HTTP status $code' : null;
+      return raw == null ? 'missing status' : 'invalid status "$raw"';
     }
-  }
 
-  return failures;
-}
-
-List<String> parseMultiStatusFailureMessages(String xmlString) {
-  final responses = parseMultiStatus(xmlString);
-  final failures = <String>[];
-
-  for (final response in responses) {
-    final status = response.statusCode;
-    if (status != null && status >= 400) {
-      final statusText = response.rawStatus ?? 'HTTP status $status';
-      final description = response.responseDescription;
-      final descriptionSuffix = description == null ? '' : '. $description';
+    final responseFailure =
+        response.rawStatus != null || response.propstats.isEmpty
+            ? failedStatus(response.statusCode, response.rawStatus)
+            : null;
+    if (responseFailure != null) {
       failures.add(
-        'Failed to process ${response.href}: $statusText$descriptionSuffix',
+        'Failed to $action ${response.href}: $responseFailure'
+        '$descriptionSuffix',
       );
     }
 
     for (final propstat in response.propstats) {
-      final statusCode = propstat.statusCode;
-      if (statusCode == null || statusCode < 400) {
-        continue;
-      }
-      final statusText = propstat.rawStatus ?? 'HTTP status $statusCode';
+      final propstatFailure =
+          failedStatus(propstat.statusCode, propstat.rawStatus);
+      if (propstatFailure == null) continue;
       final props =
           propstat.properties.values.map(_formatPropertyName).toList();
-      final propsSuffix = props.isEmpty ? '' : '. Props: $props';
-      final description = response.responseDescription;
-      final descriptionSuffix = description == null ? '' : '. $description';
+      final propsSuffix =
+          props.isEmpty && !alwaysListProps ? '' : '. $propsLabel: $props';
       failures.add(
-        'Failed to process ${response.href}: '
-        '$statusText$propsSuffix$descriptionSuffix',
+        'Failed to $action ${response.href}: '
+        '$propstatFailure$propsSuffix$descriptionSuffix',
       );
     }
   }
@@ -275,32 +298,30 @@ extension _Utils on WebdavClient {
 
     // First, try activelock/locktoken/href
     final activeLockElements =
-        document.findAllElements('activelock', namespaceUri: '*');
+        document.findAllElements('activelock', namespaceUri: 'DAV:');
     for (final activeLock in activeLockElements) {
-      final lockTokenElements =
-          activeLock.findElements('locktoken', namespaceUri: '*');
-      for (final lockToken in lockTokenElements) {
-        final href = lockToken.findElements('href', namespaceUri: '*').firstOrNull;
-        if (href != null && href.innerText.isNotEmpty) {
-          return href.innerText;
+      for (final lockToken in davChildren(activeLock, 'locktoken')) {
+        final token = hrefText(lockToken);
+        if (token != null && token.isNotEmpty) {
+          return token;
         }
       }
     }
 
     // Fall back to locktoken/href
     final lockTokenElements =
-        document.findAllElements('locktoken', namespaceUri: '*');
+        document.findAllElements('locktoken', namespaceUri: 'DAV:');
     for (final lockToken in lockTokenElements) {
-      final href = lockToken.findElements('href', namespaceUri: '*').firstOrNull;
-      if (href != null && href.innerText.isNotEmpty) {
-        return href.innerText;
+      final token = hrefText(lockToken);
+      if (token != null && token.isNotEmpty) {
+        return token;
       }
     }
 
     // Try
-    final hrefElements = document.findAllElements('href', namespaceUri: '*');
+    final hrefElements = document.findAllElements('href', namespaceUri: 'DAV:');
     for (final href in hrefElements) {
-      final text = href.innerText;
+      final text = href.innerText.trim();
       if (text.startsWith('urn:uuid:') || text.startsWith('opaquelocktoken:')) {
         return text;
       }
@@ -335,15 +356,15 @@ extension _Utils on WebdavClient {
     return '<$trimmed>';
   }
 
+  /// First state token in the If header's lists (RFC 4918 §10.4.2). Any
+  /// absolute URI is a valid lock token; resource tags outside the lists and
+  /// `Not` conditions are skipped.
   String? _extractLockTokenFromIfHeader(String ifHeader) {
-    final regex = RegExp('<([^>]+)>');
-    final matches = regex.allMatches(ifHeader);
-    for (final match in matches) {
-      final token = match.group(1);
-      if (token != null &&
-          (token.startsWith('urn:uuid:') ||
-              token.startsWith('opaquelocktoken:'))) {
-        return token;
+    final lists = RegExp(r'\(([^)]*)\)').allMatches(ifHeader);
+    for (final list in lists) {
+      final conditions = RegExp(r'(Not\s+)?<([^>]+)>').allMatches(list[1]!);
+      for (final condition in conditions) {
+        if (condition[1] == null) return condition[2]!.trim();
       }
     }
     return null;
@@ -360,7 +381,7 @@ extension _Utils on WebdavClient {
       return '';
     }
 
-    final resourceTag = resolveAgainstBaseUrl(url, path);
+    final resourceTag = absoluteUrl(path);
 
     final conditionElements = <String>[];
     if (lockToken != null) {
@@ -411,6 +432,9 @@ extension _Utils on WebdavClient {
   }
 
   String _fixCollectionPath(String path) {
+    if (_options.pathMode == PathMode.baseRelative) {
+      return path.endsWith('/') ? path : '$path/';
+    }
     if (!path.startsWith('/')) {
       path = '/$path';
     }
@@ -431,40 +455,15 @@ extension _Utils on WebdavClient {
       return;
     }
 
-    final xmlString = resp.data;
-    if (xmlString == null || xmlString.isEmpty) {
+    final failures =
+        _parseXmlBody(resp, 'PROPPATCH', parsePropPatchFailureMessages);
+    if (failures.isNotEmpty) {
       throw WebdavException(
-        message:
-            'PROPPATCH response did not include a multi-status body to inspect',
-        statusCode: resp.statusCode,
-        statusMessage: resp.statusMessage,
-        response: resp,
-      );
-    }
-
-    try {
-      final failures = parsePropPatchFailureMessages(xmlString);
-      if (failures.isNotEmpty) {
-        throw WebdavException(
-          message: failures.join('; '),
-          statusCode: 422,
-          statusMessage: resp.statusMessage,
-          response: resp,
-        );
-      }
-    } on XmlException catch (error) {
-      throw WebdavException(
-        message: 'Unable to parse PROPPATCH response: $error',
-        statusCode: resp.statusCode,
+        message: failures.join('; '),
+        statusCode: 422,
         statusMessage: resp.statusMessage,
         response: resp,
       );
     }
   }
-}
-
-int? _parseStatusCode(String statusText) {
-  final match = RegExp(r'\b(\d{3})\b').firstMatch(statusText);
-  if (match == null) return null;
-  return int.tryParse(match.group(1)!);
 }

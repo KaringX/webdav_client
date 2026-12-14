@@ -1,3 +1,7 @@
+import 'dart:convert';
+
+import 'package:webdav_client_plus/src/options.dart';
+
 /// Join [path0] and [path1] ensuring exactly one slash boundary between them.
 String joinPath(String path0, String path1) {
   while (path0.isNotEmpty && path0.endsWith('/')) {
@@ -19,7 +23,168 @@ String joinPath(String path0, String path1) {
           : '$path0/$path1';
 }
 
-/// Resolve [target] against [baseUrl] in a WebDAV-aware manner.
+final _absoluteHttpUrl = RegExp('^https?://', caseSensitive: false);
+
+/// Resolve [target] against [baseUrl] following [mode].
+String resolveTarget(String baseUrl, String target, PathMode mode) =>
+    switch (mode) {
+      PathMode.baseRelative => _resolveBaseRelative(baseUrl, target),
+      PathMode.legacy => resolveAgainstBaseUrl(baseUrl, target),
+    };
+
+/// Resolve [target] as described by [PathMode.baseRelative].
+String _resolveBaseRelative(String baseUrl, String target) {
+  if (target.startsWith(_absoluteHttpUrl)) {
+    return Uri.parse(target).toString();
+  }
+
+  final rawSegments = target.split('/');
+  final segments = <String>[];
+  for (final segment in rawSegments) {
+    switch (segment) {
+      case '' || '.':
+        continue;
+      case '..':
+        if (segments.isEmpty) {
+          throw ArgumentError.value(target, 'path', 'escapes the base URL');
+        }
+        segments.removeLast();
+      default:
+        segments.add(segment);
+    }
+  }
+
+  final baseUri = Uri.parse(baseUrl);
+  final buffer = StringBuffer(_collectionPath(baseUri.path))
+    ..writeAll(segments.map(Uri.encodeComponent), '/');
+  if (segments.isNotEmpty && const {'', '.', '..'}.contains(rawSegments.last)) {
+    buffer.write('/');
+  }
+  return _replaceRawPath(baseUri, buffer.toString());
+}
+
+/// Convert a response [href] to the target form of [PathMode.baseRelative]:
+/// the decoded path relative to [baseUrl] when the
+/// href lies inside it, otherwise the absolute URL. Relative hrefs resolve
+/// against [requestUrl], the URL the response answers.
+String hrefToTarget(String baseUrl, String href, {String? requestUrl}) {
+  final baseUri = Uri.parse(baseUrl);
+  // A fragment never reaches the server, so it does not change the resource;
+  // a query does.
+  final uri =
+      Uri.parse(requestUrl ?? baseUrl).resolve(href.trim()).removeFragment();
+  if (!sameOrigin(uri, baseUri) || uri.hasQuery) {
+    return uri.toString();
+  }
+
+  // Servers may encode the base path differently, so compare decoded
+  // segments.
+  final baseSegments = baseUri.pathSegments.where((s) => s.isNotEmpty);
+  final path = uri.path.isEmpty ? '/' : uri.path;
+  final segments = path.substring(1).split('/');
+  var index = 0;
+  for (final baseSegment in baseSegments) {
+    if (index >= segments.length ||
+        _decodeSegment(segments[index]) != baseSegment) {
+      return uri.toString();
+    }
+    index++;
+  }
+
+  final decoded = <String>[];
+  for (var i = index; i < segments.length; i++) {
+    final segment = _decodeSegment(segments[i]);
+    // Names the decoded form cannot express, such as an encoded `/`, keep
+    // the URL so the exact resource stays addressable.
+    final isLast = i == segments.length - 1;
+    if (segment == null ||
+        segment.contains('/') ||
+        segment == '.' ||
+        segment == '..' ||
+        (segment.isEmpty && !isLast)) {
+      return uri.toString();
+    }
+    decoded.add(segment);
+  }
+  return '/${decoded.join('/')}';
+}
+
+/// Strictly percent-decode a path [segment], or `null` when it is not valid
+/// UTF-8 percent-encoding.
+String? _decodeSegment(String segment) {
+  try {
+    return Uri.decodeComponent(segment);
+  } on FormatException {
+    return null;
+  }
+}
+
+/// Whether [a] and [b] share scheme, host and port (RFC 6454 §5), treating a
+/// missing scheme as http and a missing port as the scheme's default.
+bool sameOrigin(Uri a, Uri b) {
+  String scheme(Uri uri) =>
+      uri.scheme.isEmpty ? 'http' : uri.scheme.toLowerCase();
+  int port(Uri uri) => uri.hasPort
+      ? uri.port
+      : switch (scheme(uri)) { 'https' => 443, 'http' => 80, _ => 0 };
+  return scheme(a) == scheme(b) &&
+      a.host.toLowerCase() == b.host.toLowerCase() &&
+      port(a) == port(b);
+}
+
+/// Whether [statusCode] is a redirect status handled automatically.
+bool isRedirectStatus(int? statusCode) =>
+    statusCode == 301 ||
+    statusCode == 302 ||
+    statusCode == 303 ||
+    statusCode == 307 ||
+    statusCode == 308;
+
+/// Whether automatically following a redirect from [sourceUri] to [targetUri]
+/// is safe for [method].
+///
+/// Same-origin redirects are allowed for any method (unless the target injects
+/// different `userInfo`). Cross-origin redirects are allowed only for bodyless
+/// safe read methods (`GET`/`HEAD`) without `userInfo` — callers must strip
+/// sensitive headers on cross-origin hops — and never across an `https` to
+/// `http` downgrade or to non-HTTP(S) targets.
+bool canFollowRedirect(
+  Uri sourceUri,
+  Uri targetUri,
+  int? statusCode,
+  String method, {
+  bool hasBody = false,
+}) {
+  if (!isRedirectStatus(statusCode)) {
+    return false;
+  }
+  final targetScheme = targetUri.scheme.toLowerCase();
+  if ((targetScheme != 'http' && targetScheme != 'https') ||
+      targetUri.host.isEmpty) {
+    return false;
+  }
+  final isSameOrigin = sameOrigin(sourceUri, targetUri);
+  if (targetUri.userInfo.isNotEmpty &&
+      (!isSameOrigin || targetUri.userInfo != sourceUri.userInfo)) {
+    return false;
+  }
+  if (isSameOrigin) {
+    return true;
+  }
+  if (hasBody) {
+    return false;
+  }
+  if (sourceUri.scheme.toLowerCase() == 'https' && targetScheme != 'https') {
+    return false;
+  }
+  final normalized = method.toUpperCase();
+  return normalized == 'GET' || normalized == 'HEAD';
+}
+
+String _collectionPath(String path) => path.endsWith('/') ? path : '$path/';
+
+/// Resolve [target] against [baseUrl] as described by [PathMode.legacy].
+// TODO: remove with the legacy path mode.
 ///
 /// Preserves percent-encoding of special characters (such as `%2F` for `/`)
 /// that would otherwise be decoded and lost through `Uri.pathSegments`.
@@ -37,7 +202,8 @@ String resolveAgainstBaseUrl(String baseUrl, String target) {
     return Uri.parse(baseUrl).toString();
   }
 
-  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+  // Schemes are case-insensitive (RFC 3986 §3.1).
+  if (trimmed.startsWith(_absoluteHttpUrl)) {
     return Uri.parse(trimmed).toString();
   }
 
@@ -258,3 +424,90 @@ bool _isHexDigit(int code) =>
     (code >= 0x30 && code <= 0x39) || // 0-9
     (code >= 0x41 && code <= 0x46) || // A-F
     (code >= 0x61 && code <= 0x66); // a-f
+
+/// Percent-decode an href. Characters outside `%XX` escapes, such as raw
+/// non-ASCII text some servers send, are kept as they are. The href is
+/// returned unchanged when it is not valid percent-encoding (such as a bare
+/// `%`) or the escapes are not UTF-8.
+String decodeHref(String href) {
+  if (!href.contains('%')) return href;
+  final bytes = <int>[];
+  for (var i = 0; i < href.length; i++) {
+    if (href[i] != '%') {
+      final rune = href.codeUnitAt(i);
+      // Keep surrogate pairs together so they encode as one code point.
+      final end = rune >= 0xD800 && rune <= 0xDBFF && i + 1 < href.length
+          ? i + 2
+          : i + 1;
+      bytes.addAll(utf8.encode(href.substring(i, end)));
+      i = end - 1;
+    } else if (_isEscapeAt(href, i)) {
+      bytes.add(int.parse(href.substring(i + 1, i + 3), radix: 16));
+      i += 2;
+    } else {
+      return href;
+    }
+  }
+  try {
+    return utf8.decode(bytes);
+  } on FormatException {
+    return href;
+  }
+}
+
+/// Comparison key of [href] as described by [PathMode.legacy].
+// TODO: remove with the legacy path mode.
+String legacyHrefKey(
+  String href, {
+  required bool treatAsCollection,
+}) {
+  var value = href.trim();
+  if (value.isEmpty) {
+    return treatAsCollection ? '/' : '/';
+  }
+
+  Uri? parsed;
+  try {
+    parsed = Uri.parse(value);
+  } catch (_) {
+    parsed = null;
+  }
+
+  if (parsed != null) {
+    if (parsed.hasScheme || value.startsWith('/')) {
+      value = parsed.path;
+    } else if (parsed.path.isNotEmpty) {
+      value = parsed.path;
+    }
+  }
+
+  final queryIndex = value.indexOf('?');
+  if (queryIndex != -1) {
+    value = value.substring(0, queryIndex);
+  }
+
+  final fragmentIndex = value.indexOf('#');
+  if (fragmentIndex != -1) {
+    value = value.substring(0, fragmentIndex);
+  }
+
+  if (!value.startsWith('/')) {
+    value = '/$value';
+  }
+
+  value = value.replaceAll(RegExp('/+'), '/');
+  if (value.isEmpty) {
+    value = '/';
+  }
+
+  if (treatAsCollection) {
+    if (!value.endsWith('/')) {
+      value = '$value/';
+    }
+  } else if (value.length > 1 && value.endsWith('/')) {
+    value = value.substring(0, value.length - 1);
+  }
+
+  // Servers may percent-encode differently than the client did.
+  return decodeHref(value);
+}

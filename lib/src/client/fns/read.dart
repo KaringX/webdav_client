@@ -32,15 +32,11 @@ extension WebdavClientRead on WebdavClient {
       headers: headers,
     );
 
-    final str = resp.data;
-    if (str == null) {
-      throw WebdavException(
-        message: 'No data returned',
-        statusCode: resp.statusCode,
-      );
-    }
-
-    return WebdavFile.parseFiles(path, str);
+    return _parseXmlBody(
+      resp,
+      'PROPFIND',
+      (body) => _parseFiles(body, path, skipSelf: true),
+    );
   }
 
   /// Read a single files properties
@@ -57,8 +53,6 @@ extension WebdavClientRead on WebdavClient {
     Map<String, String> namespaces = const <String, String>{},
     Map<String, dynamic>? headers,
   }) async {
-    // path = _fixSlashes(path);
-
     final xmlStr = findType.buildXmlStr(
       properties,
       namespaceMap: namespaces,
@@ -72,15 +66,13 @@ extension WebdavClientRead on WebdavClient {
       headers: headers,
     );
 
-    final str = resp.data;
-    if (str == null) {
-      throw WebdavException(
-        message: 'No data returned',
-        statusCode: resp.statusCode,
-      );
-    }
-
-    return WebdavFile.parseFiles(path, str, skipSelf: false).firstOrNull;
+    // Depth 0 may still list other resources; pick the one requested.
+    return _parseXmlBody(
+      resp,
+      'PROPFIND',
+      (body) => _parseFiles(body, path)
+          .firstWhereOrNull((file) => _isTarget(file.path, path)),
+    );
   }
 
   /// Read the bytes of a file
@@ -124,7 +116,7 @@ extension WebdavClientRead on WebdavClient {
     );
 
     if (resp.statusCode != 200 && resp.statusCode != 206) {
-      throw _newResponseError(resp);
+      throw await _client._streamResponseError(resp);
     }
     if (resp.data == null) {
       throw _newResponseError(resp, 'Response data is null');
